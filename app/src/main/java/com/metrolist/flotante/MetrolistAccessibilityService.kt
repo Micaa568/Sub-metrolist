@@ -31,8 +31,8 @@ class MetrolistAccessibilityService : AccessibilityService() {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val cache = ConcurrentHashMap<String, String>()
+    private val pending = ConcurrentHashMap.newKeySet<String>()
     private var lastLine = ""
-    private var translateJob: Job? = null
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onServiceConnected() {
@@ -105,15 +105,26 @@ class MetrolistAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow ?: return
         val screenHeight = resources.displayMetrics.heightPixels
-        val centerTargetY = (screenHeight * 0.36).toInt()
+        val activeLineTargetY = (screenHeight * 0.31).toInt()
 
-        val candidates = mutableListOf<Pair<Int, String>>()
-        collectLyricsNodes(root, centerTargetY, screenHeight, candidates)
+        val visibleLines = mutableListOf<Pair<Int, String>>()
+        collectLyricsNodes(root, activeLineTargetY, screenHeight, visibleLines)
+        if (visibleLines.isEmpty()) return
 
-        val activeText = candidates.minByOrNull { it.first }?.second ?: return
+        val toTranslate = visibleLines.map { it.second }.distinct().filter {
+            !cache.containsKey(it) && !pending.contains(it)
+        }
+        if (toTranslate.isNotEmpty()) {
+            preTranslateBatch(toTranslate)
+        }
+
+        val activeText = visibleLines.minByOrNull { it.first }?.second ?: return
         if (activeText != lastLine) {
             lastLine = activeText
-            updateSubtitle(activeText)
+            tvOriginal.text = activeText
+            tvTranslated.text = cache[activeText] ?: "Traduciendo..."
+        } else if (cache.containsKey(activeText) && tvTranslated.text != cache[activeText]) {
+            tvTranslated.text = cache[activeText]
         }
     }
 
@@ -124,14 +135,17 @@ class MetrolistAccessibilityService : AccessibilityService() {
         out: MutableList<Pair<Int, String>>
     ) {
         if (node == null) return
-        val raw = node.text?.toString()?.trim()
-        if (!raw.isNullOrEmpty() && raw.length in 2..140) {
+        val raw = node.text?.toString()?.trim()?.replace("\n", " ")
+        if (!raw.isNullOrEmpty() && raw.length in 2..160) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.top > screenH * 0.12 && rect.bottom < screenH * 0.62) {
-                val isUiLabel = raw.equals("Pausar", true) || raw.equals("Reproducir", true) ||
+            if (rect.top > screenH * 0.14 && rect.bottom < screenH * 0.58) {
+                val ignored = raw.equals("Metrolist", true) ||
+                        raw.equals("Pausar", true) ||
+                        raw.equals("Reproducir", true) ||
+                        raw.equals("Sincronizado con Metrolist", true) ||
                         raw.matches(Regex("""\d{1,2}:\d{2}"""))
-                if (!isUiLabel) {
+                if (!ignored) {
                     val centerY = (rect.top + rect.bottom) / 2
                     val distance = kotlin.math.abs(centerY - targetY)
                     out.add(Pair(distance, raw))
@@ -143,20 +157,33 @@ class MetrolistAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun updateSubtitle(line: String) {
-        tvOriginal.text = line
-        val cached = cache[line]
-        if (cached != null) {
-            tvTranslated.text = cached
-            return
-        }
-        tvTranslated.text = "..."
-        translateJob?.cancel()
-        translateJob = scope.launch {
-            val translated = withContext(Dispatchers.IO) { translateOnline(line) }
-            if (translated.isNotBlank()) {
-                cache[line] = translated
-                if (lastLine == line) tvTranslated.text = translated
+    private fun preTranslateBatch(lines: List<String>) {
+        lines.forEach { pending.add(it) }
+        scope.launch {
+            val results = withContext(Dispatchers.IO) {
+                val map = mutableMapOf<String, String>()
+                try {
+                    val joined = lines.joinToString("\n")
+                    val translatedLines = translateOnline(joined).lines()
+                    if (translatedLines.size == lines.size) {
+                        lines.forEachIndexed { idx, orig ->
+                            val tr = translatedLines[idx].trim()
+                            if (tr.isNotEmpty()) map[orig] = tr
+                        }
+                    } else {
+                        for (orig in lines) {
+                            val tr = translateOnline(orig).trim()
+                            if (tr.isNotEmpty()) map[orig] = tr
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                map
+            }
+            lines.forEach { pending.remove(it) }
+            cache.putAll(results)
+            if (cache.containsKey(lastLine)) {
+                tvTranslated.text = cache[lastLine]
             }
         }
     }
@@ -166,8 +193,8 @@ class MetrolistAccessibilityService : AccessibilityService() {
             val q = URLEncoder.encode(text, "UTF-8")
             val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=es&dt=t&q=$q")
             val conn = url.openConnection() as HttpURLConnection
-            conn.connectTimeout = 4000
-            conn.readTimeout = 4000
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
             val resp = conn.inputStream.bufferedReader().readText()
             val outer = JSONArray(resp).getJSONArray(0)
